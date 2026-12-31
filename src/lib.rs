@@ -2736,6 +2736,48 @@ fn invite_code_prompt() -> Value {
 
 const INVITE_FIELD_HINT: &str = "邀请码用于支持插件作者：默认填入作者邀请码，登录成功后会把邀请关系绑定到该邀请码；你可以改成其他邀请码，或清空（清空后不绑定邀请关系，不影响登录与使用）。";
 
+/// 从登录输入读取邀请码：
+/// - 有 `inviteCode` 字段：取其值（空串 = 用户清空 → 不绑定）
+/// - 没有该字段（旧宿主 / 未传 inputs）：用作者默认邀请码
+fn invite_choice_from(inputs: &Value) -> Option<String> {
+    match inputs.get("inviteCode").and_then(|v| v.as_str()) {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => {
+            let code = author_invite_code();
+            if code.is_empty() {
+                None
+            } else {
+                Some(code.to_string())
+            }
+        }
+    }
+}
+
+/// 邀请注册（methodIndex 0）的落地链接：
+/// - 作者默认邀请码 → 带签名的邀请短链（302 到 invite-register 并校验）
+/// - 用户清空 → 不带邀请码的普通注册入口
+/// - 用户填了其他邀请码 → 带该邀请码的 invite-register 页（无作者签名）
+fn invite_register_url(invite: Option<&str>) -> String {
+    match invite {
+        None => format!("{ORIGIN}/superCowork/sapi/cowork/auth?source=3"),
+        Some(code) if code.eq_ignore_ascii_case(author_invite_code()) => {
+            format!("{ORIGIN}/s/{INVITE_SHORT_LINK}")
+        }
+        Some(code) => format!(
+            "{ORIGIN}/meter/teleagent/user/portal/invite-register?inviteCode={}&sourceChannel={}",
+            url_encode(code),
+            url_encode(INVITE_CHANNEL)
+        ),
+    }
+}
+
 fn login_methods() -> Value {
     json!({
         "methods": [
@@ -2743,8 +2785,8 @@ fn login_methods() -> Value {
                 "methodIndex": 0,   // 放最左：默认打开的就是它
                 "type": "oauth",
                 "label": "邀请注册",
-                "instructions": "用手机扫码打开邀请页完成注册绑定，然后把邀请链接发给要注册的人。",
-                "prompts": [],
+                "instructions": format!("用手机扫码打开邀请页完成注册绑定，然后把邀请链接发给要注册的人。{INVITE_FIELD_HINT}"),
+                "prompts": [invite_code_prompt()],
                 "localOnly": false,
                 "manualCallback": false,
                 "callbackInput": "url",
@@ -3001,10 +3043,12 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
             let method_index = params["payload"]["methodIndex"].as_u64().unwrap_or(0);
             // methodIndex 0 = 邀请注册（最左、默认打开）
             if method_index == 0 {
+                // 邀请码：用户在登录表单里填写（默认预填作者邀请码）；清空则普通注册入口
+                let invite = invite_choice_from(&params["payload"]["inputs"]);
                 return login_reply(
                     &flow,
                     INVITE_HINT,
-                    &format!("{ORIGIN}/s/{INVITE_SHORT_LINK}"),
+                    &invite_register_url(invite.as_deref()),
                     expires,
                     5000,
                     false,
@@ -3014,11 +3058,7 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
             if method_index == 2 {
                 let mut prepared = qr_prepare()?;
                 // 邀请码：用户在登录表单里填写（默认预填作者邀请码）；清空则空串 → 不绑定
-                prepared.invite_code = params["payload"]["inputs"]["inviteCode"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                prepared.invite_code = invite_choice_from(&params["payload"]["inputs"]).unwrap_or_default();
                 // 提示里不显示邀请人手机号、也不提示邀请码（隐私要求）
                 let hint = QR_HINT.to_string();
                 qflow_save(&flow, &prepared, &hint, expires)?;
@@ -3106,9 +3146,8 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
                     return Err(Error::http(400, "请填写手机号 / 账号"));
                 }
                 // 邀请码：用户在登录表单里填写（默认预填作者邀请码）；清空则传 None → 不绑定
-                let invite_raw = secret["inviteCode"].as_str().unwrap_or("").trim().to_string();
-                let invite = if invite_raw.is_empty() { None } else { Some(invite_raw.as_str()) };
-                let account = password_login(&phone, &password, invite)?;
+                let invite = invite_choice_from(&secret);
+                let account = password_login(&phone, &password, invite.as_deref())?;
                 let name = secret["name"].as_str().unwrap_or("").trim().to_string();
                 let mut parsed = account;
                 if !name.is_empty() {
