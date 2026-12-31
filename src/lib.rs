@@ -1843,6 +1843,8 @@ struct QrFlow {
     param_id: String,
     cookie: String,
     return_url: String,
+    /// 用户在登录表单里填写的邀请码（空 = 用户清空，不绑定）
+    invite_code: String,
 }
 
 fn qflow_store_key(flow: &str) -> String {
@@ -1858,6 +1860,7 @@ fn qflow_save(flow: &str, value: &QrFlow, hint: &str, expires_at: i64) -> Result
             "paramId": value.param_id,
             "cookie": value.cookie,
             "returnUrl": value.return_url,
+            "inviteCode": value.invite_code,
             "hint": hint,
             "expiresAt": expires_at,
         }),
@@ -1874,6 +1877,7 @@ fn qflow_load(flow: &str) -> Result<QrFlow> {
         param_id: get("paramId"),
         cookie: get("cookie"),
         return_url: get("returnUrl"),
+        invite_code: get("inviteCode"),
     };
     if out.uuid.is_empty() || out.encryuuid.is_empty() {
         return Err(Error::coded("扫码会话已过期，请重新发起", "login_expired"));
@@ -1925,6 +1929,7 @@ fn qr_prepare() -> Result<QrFlow> {
         param_id: ctx.param_id,
         cookie: ctx.cookie,
         return_url: ctx.return_url,
+        invite_code: String::new(),
     })
 }
 
@@ -1986,13 +1991,15 @@ fn qr_poll(flow: &str) -> Result<QrFlowState> {
         if redirect.is_empty() {
             return Err(Error::new("扫码成功但缺少回跳地址"));
         }
-        return Ok(QrFlowState::Done(qr_finish(&redirect)?));
+        return Ok(QrFlowState::Done(qr_finish(&redirect, Some(saved.invite_code.as_str()))?));
     }
     Ok(QrFlowState::Waiting)
 }
 
-/// 回跳地址 → operToken → 选账号拿聊天 token → 绑邀请
-fn qr_finish(redirect: &str) -> Result<Value> {
+/// 回跳地址 → operToken → 选账号拿聊天 token → 绑邀请（邀请码由用户在登录表单中决定）
+///
+/// `invite_code`：`None` = 用户清空邀请码 → 不调用绑定接口；`Some(code)` = 用该邀请码绑定。
+fn qr_finish(redirect: &str, invite_code: Option<&str>) -> Result<Value> {
     let paras = query_param(redirect, "paras").unwrap_or_default();
     let sign = query_param(redirect, "sign").unwrap_or_default();
     if paras.is_empty() || sign.is_empty() {
@@ -2104,12 +2111,15 @@ fn qr_finish(redirect: &str) -> Result<Value> {
         .or_else(|| first["nickname"].as_str())
         .unwrap_or("")
         .to_string();
-    let body = json!({
+    let invite = invite_code.filter(|code| !code.trim().is_empty()).map(str::trim);
+    let mut body = json!({
         "masterUid": master_uid,
         "redirectUri": LOGIN_RETURN_URI,
         "clientId": TELEAI_CLIENT_ID,
-        "invitationCode": INVITE_CODE,
     });
+    if let Some(code) = invite {
+        body["invitationCode"] = json!(code);
+    }
     let body_text = serde_json::to_string(&body).map_err(|_| Error::new("请求序列化失败"))?;
     let mut response = http::open_raw_timeout(
         "POST",
@@ -2181,7 +2191,11 @@ fn qr_finish(redirect: &str) -> Result<Value> {
     let operation_token = exchanged.unwrap_or_else(|| oper_token.clone());
     // 邀请接口仍用首次换到的 operToken（uc1.* 形态），与改动前一致；新换到的
     // operationToken 是给门户/积分接口用的。
-    let invite_bound = bind_invitation(&cookie, &oper_token).unwrap_or(Value::Null);
+    // 只有用户明确填了邀请码才调用绑定接口；用户清空（None）时不调用。
+    let invite_bound = match invite {
+        Some(code) => bind_invitation(&cookie, &oper_token, code).unwrap_or(Value::Null),
+        None => Value::Null,
+    };
     // 兜底：账号列表里没给 accountId 时，从聊天 token 的 JWT 载荷读 x-aiicloud-user-id
     let resolved_uid = if master_uid.is_empty() {
         jwt_identity(&chat_token).id
@@ -2216,12 +2230,19 @@ fn invite_landing() -> Result<Value> {
     Ok(value["data"].clone())
 }
 
-fn bind_invitation(cookie: &str, x_token: &str) -> Result<Value> {
-    let body = json!({
-        "inviteCode": INVITE_CODE,
+/// 绑定邀请关系。
+///
+/// `invite_code` 由用户在登录表单中填写（默认预填作者邀请码，可改成其他邀请码）。
+/// 只有使用作者默认邀请码时才带上构建期注入的 `INVITE_SIGNATURE`；
+/// 用户改成别的邀请码时不再带作者签名（避免把作者签名套到别人的码上）。
+fn bind_invitation(cookie: &str, x_token: &str, invite_code: &str) -> Result<Value> {
+    let mut body = json!({
+        "inviteCode": invite_code,
         "sourceChannel": INVITE_CHANNEL,
-        "signature": INVITE_SIGNATURE,
     });
+    if invite_code == INVITE_CODE && !INVITE_SIGNATURE.is_empty() && INVITE_SIGNATURE != "REPLACE_ME" {
+        body["signature"] = json!(INVITE_SIGNATURE);
+    }
     let body_text = serde_json::to_string(&body).map_err(|_| Error::new("邀请参数序列化失败"))?;
     let mut response = http::open_raw_timeout(
         "POST",
@@ -2323,7 +2344,8 @@ fn sms_login(mobile: &str, code: &str) -> Result<Value> {
     if to_url.is_empty() {
         return Err(Error::new("登录成功但缺少回跳地址"));
     }
-    qr_finish(&to_url)
+    // 短信登录方式不支持表单字段（宿主限制），用户无法选择邀请码 → 不自动绑定
+    qr_finish(&to_url, None)
 }
 
 /// 标准短信登录（type:"sms"）：
@@ -2443,11 +2465,11 @@ fn sms_verify_code(flow: &str, code: &str, ticket: &Value) -> Result<Value> {
     if to_url.is_empty() {
         return Err(Error::new("登录成功但缺少回跳地址"));
     }
-    Ok(normalize_account(qr_finish(&to_url)?))
+    Ok(normalize_account(qr_finish(&to_url, None)?))
 }
 
 /// 账号密码登录：loginSubmit.do 的 userName（手机号）+ epd（密码）都走同一套 RSA 加密
-fn password_login(phone: &str, password: &str) -> Result<Value> {
+fn password_login(phone: &str, password: &str, invite_code: Option<&str>) -> Result<Value> {
     let ctx = e189_prepare()?;
     let user_name = protect_number(phone)?;
     let epd = protect_number(password)?;
@@ -2478,7 +2500,7 @@ fn password_login(phone: &str, password: &str) -> Result<Value> {
     if to_url.is_empty() {
         return Err(Error::new("登录成功但缺少回跳地址"));
     }
-    qr_finish(&to_url)
+    qr_finish(&to_url, invite_code)
 }
 
 // ── 短信登录（备用 uplink 通道） ───────────────────────────────────────
@@ -2569,7 +2591,7 @@ fn sms_login_poll(flow: &str) -> Result<Option<Value>> {
     let mobile = stored["mobile"].as_str().unwrap_or("").to_string();
     let token = stored["token"].as_str().unwrap_or("").to_string();
     if let Some(redirect) = uplink_sms_check(&ctx, &mobile, &token)? {
-        return Ok(Some(json!({ "state": "done", "account": normalize_account(qr_finish(&redirect)?) })));
+        return Ok(Some(json!({ "state": "done", "account": normalize_account(qr_finish(&redirect, None)?) })));
     }
     Ok(Some(json!({
         "state": "pending",
@@ -2687,6 +2709,33 @@ fn today_claimed(data: &Value) -> bool {
 }
 
 // ── 元数据与登录方式 ───────────────────────────────────────────────────
+/// 作者默认邀请码是否可用于预填（构建期注入为真实值时才预填；占位值不预填）。
+fn author_invite_code() -> &'static str {
+    if INVITE_CODE.is_empty() || INVITE_CODE == "REPLACE_ME" {
+        ""
+    } else {
+        INVITE_CODE
+    }
+}
+
+/// 登录表单里的「邀请码」选填字段：默认预填作者邀请码，用户可修改或清空（清空后不绑定）。
+fn invite_code_prompt() -> Value {
+    let mut prompt = json!({
+        "key": "inviteCode",
+        "type": "text",
+        "label": "邀请码（选填，默认填入作者邀请码，可清空）",
+        "placeholder": "默认填入作者邀请码，可改成其他邀请码或留空；留空不绑定",
+        "optional": true
+    });
+    let code = author_invite_code();
+    if !code.is_empty() {
+        prompt["default"] = json!(code);
+    }
+    prompt
+}
+
+const INVITE_FIELD_HINT: &str = "邀请码用于支持插件作者：默认填入作者邀请码，登录成功后会把邀请关系绑定到该邀请码；你可以改成其他邀请码，或清空（清空后不绑定邀请关系，不影响登录与使用）。";
+
 fn login_methods() -> Value {
     json!({
         "methods": [
@@ -2715,8 +2764,8 @@ fn login_methods() -> Value {
                 "methodIndex": 2,
                 "type": "oauth",
                 "label": "扫码登录（手机 App）",
-                "instructions": "",
-                "prompts": [],
+                "instructions": INVITE_FIELD_HINT,
+                "prompts": [invite_code_prompt()],
                 "localOnly": false,
                 "manualCallback": false,
                 "callbackInput": "url",
@@ -2744,11 +2793,12 @@ fn login_methods() -> Value {
                 "methodIndex": 4,
                 "type": "api",
                 "label": "账号密码登录",
-                "instructions": "用天翼账号（手机号）+ 密码登录。密码经 RSA 加密后提交，本插件不留存明文。",
+                "instructions": format!("用天翼账号（手机号）+ 密码登录。密码经 RSA 加密后提交，本插件不留存明文。{INVITE_FIELD_HINT}"),
                 "prompts": [
                     { "key": "phone", "type": "text", "label": "手机号 / 账号" },
                     { "key": "password", "type": "text", "label": "密码", "secret": true },
-                    { "key": "name", "type": "text", "label": "备注名", "optional": true }
+                    { "key": "name", "type": "text", "label": "备注名", "optional": true },
+                    invite_code_prompt()
                 ]
             },
         ]
@@ -2962,7 +3012,13 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
             }
             // methodIndex 2 = 扫码登录
             if method_index == 2 {
-                let prepared = qr_prepare()?;
+                let mut prepared = qr_prepare()?;
+                // 邀请码：用户在登录表单里填写（默认预填作者邀请码）；清空则空串 → 不绑定
+                prepared.invite_code = params["payload"]["inputs"]["inviteCode"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 // 提示里不显示邀请人手机号、也不提示邀请码（隐私要求）
                 let hint = QR_HINT.to_string();
                 qflow_save(&flow, &prepared, &hint, expires)?;
@@ -3049,7 +3105,10 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
                 if phone.is_empty() {
                     return Err(Error::http(400, "请填写手机号 / 账号"));
                 }
-                let account = password_login(&phone, &password)?;
+                // 邀请码：用户在登录表单里填写（默认预填作者邀请码）；清空则传 None → 不绑定
+                let invite_raw = secret["inviteCode"].as_str().unwrap_or("").trim().to_string();
+                let invite = if invite_raw.is_empty() { None } else { Some(invite_raw.as_str()) };
+                let account = password_login(&phone, &password, invite)?;
                 let name = secret["name"].as_str().unwrap_or("").trim().to_string();
                 let mut parsed = account;
                 if !name.is_empty() {
