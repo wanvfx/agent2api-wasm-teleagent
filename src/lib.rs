@@ -643,7 +643,20 @@ fn classify_error(status: u16, body: &Value) -> Value {
 
     // TeleAgent 的业务码（HAR/文档实测）：
     //   40104 签名无效 / 40105 请求疑似攻击 / 40108 token 无效或类型错 → 凭证类
-    //   40109 模型通道封禁；402 / 4029 积分不足 → 限额类
+    //   40109 当前用户被封禁（current user is banned）→ 账号封禁（不是凭证问题，不该走续期）
+    //   402 / 4029 积分不足 → 限额类
+    let lower = raw_message.to_ascii_lowercase();
+    let banned = upstream_code == Some(40109)
+        || lower.contains("current user is banned")
+        || lower.contains("banned");
+    if banned {
+        return json!({
+            "kind": "fatal",
+            "status": 401,
+            "message": "TeleAgent 账号已被封禁（上游 40109：current user is banned）。该账号无法继续使用，请更换账号或联系 TeleAgent 官方。",
+            "upstream_code": 40109,
+        });
+    }
     let auth_like = status == 401
         || matches!(upstream_code, Some(40104) | Some(40105) | Some(40108));
     let quota_like = status == 429
@@ -3337,10 +3350,33 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
             if !(200..300).contains(&status) {
                 let bytes = response.bytes(1024 * 1024).unwrap_or_default();
                 let text = String::from_utf8_lossy(&bytes).to_string();
-                return Err(Error::http(
+                // 解析上游 JSON 业务码（如 40109 = current user is banned），
+                // 让错误分类能识别「账号被封禁」而不是误判成「凭证过期」。
+                let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let upstream_code = parsed["code"]
+                    .as_i64()
+                    .or_else(|| parsed["code"].as_str().and_then(|s| s.parse().ok()));
+                let upstream_message = parsed["message"]
+                    .as_str()
+                    .or_else(|| parsed["msg"].as_str())
+                    .unwrap_or("");
+                let lower = upstream_message.to_ascii_lowercase();
+                let banned = upstream_code == Some(40109) || lower.contains("banned");
+                let mut error = Error::http(
                     status,
-                    format!("TeleAgent 上游错误（HTTP {status}）：{}", redact(&truncate(&text, 300))),
-                ));
+                    if banned {
+                        format!(
+                            "TeleAgent 账号已被封禁（上游 40109：{}）。该账号无法继续使用，请更换账号或联系 TeleAgent 官方。",
+                            redact(&truncate(upstream_message, 120))
+                        )
+                    } else {
+                        format!("TeleAgent 上游错误（HTTP {status}）：{}", redact(&truncate(&text, 300)))
+                    },
+                );
+                if let Some(code) = upstream_code {
+                    error.upstream_code = Some(code);
+                }
+                return Err(error);
             }
             sdk::stream_head(status)?;
             while let Some(chunk) = response.read()? {
